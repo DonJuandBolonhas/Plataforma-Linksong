@@ -1,12 +1,15 @@
-
 /* =========================================================
    CONEXÃO SONORA — GERENCIAMENTO DE LANÇAMENTOS
-   Cadastro, edição, exclusão, filtros e armazenamento.
+   Integração com Supabase (Postgres + Storage).
    ========================================================= */
 
-const STORAGE_KEY = "conexaoSonora.lancamentos";
+import { supabase } from "./supabase-client.js";
 
-let releases = loadReleases();
+const COVERS_BUCKET = "midia";
+
+/* ---------- Estado ---------- */
+
+let releases = [];
 let editingReleaseId = null;
 let currentFilter = "todos";
 
@@ -24,35 +27,15 @@ function getCategory(trackAmount) {
   return "album";
 }
 
-/* ---------- Armazenamento ---------- */
-
-function loadReleases() {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    return saved ? JSON.parse(saved) : [];
-  } catch (error) {
-    console.error("Erro ao carregar lançamentos:", error);
-    return [];
-  }
-}
-
-function saveReleases() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(releases));
-    return true;
-  } catch (error) {
-    console.error("Erro ao salvar lançamentos:", error);
-    alert("Não foi possível salvar. Verifique o espaço disponível no navegador.");
-    return false;
-  }
-}
-
 /* ---------- Elementos HTML ---------- */
 
 const grid = document.getElementById("releaseGrid");
 const emptyState = document.getElementById("emptyState");
 const modal = document.getElementById("modal");
+const detailsModal = document.getElementById("detailsModal");
+const detailsContent = document.getElementById("detailsContent");
 const form = document.getElementById("releaseForm");
+const submitButton = document.getElementById("btnPublicar");
 
 const trackList = document.getElementById("trackList");
 const trackCount = document.getElementById("trackCount");
@@ -71,10 +54,7 @@ const titulo = document.getElementById("titulo");
 const ano = document.getElementById("ano");
 const modalTitle = document.getElementById("modalTitle");
 
-const searchInput = document.querySelector(
-  '.search input[type="search"]'
-);
-
+const searchInput = document.querySelector('.search input[type="search"]');
 const sortSelect = document.querySelector(".select");
 
 /* ---------- Segurança de texto ---------- */
@@ -89,11 +69,178 @@ function escapeHTML(value = "") {
   })[char]);
 }
 
-/* ---------- Cards ---------- */
+/* =========================================================
+   SUPABASE — ACESSO A DADOS
+   ========================================================= */
+
+/** Carrega os lançamentos e suas respectivas faixas. */
+async function fetchReleases() {
+  const { data, error } = await supabase
+    .from("midia")
+    .select(`
+      id,
+      titulo,
+      tipo,
+      dataEnvio,
+      capa_url,
+      faixas (
+        id,
+        numero,
+        nome,
+        duracao,
+        link
+      )
+    `)
+    .order("dataEnvio", { ascending: false });
+
+  if (error) {
+    console.error("Erro ao carregar lançamentos:", error);
+    alert("Não foi possível carregar seus lançamentos.");
+    return;
+  }
+
+  releases = (data || []).map(release => {
+    const faixas = [...(release.faixas || [])]
+      .sort((a, b) => Number(a.numero) - Number(b.numero));
+
+    return {
+      id: release.id,
+      title: release.titulo,
+      year: release.dataEnvio || "",
+      cover: release.capa_url,
+      tracks: faixas.length,
+      category: release.tipo,
+      faixaDetalhes: faixas.map(track => ({
+        numero: track.numero,
+        nome: track.nome,
+        duracao: track.duracao || "",
+        link: track.link || ""
+      }))
+    };
+  });
+
+  renderReleases();
+}
+
+/** Envia a imagem para o Supabase Storage. */
+async function uploadCover(file) {
+  const extension = (file.name.split(".").pop() || "jpg").toLowerCase();
+  const path = `${crypto.randomUUID()}.${extension}`;
+
+  const { error } = await supabase.storage
+    .from(COVERS_BUCKET)
+    .upload(path, file, {
+      contentType: file.type,
+      upsert: false
+    });
+
+  if (error) throw error;
+
+  const { data } = supabase.storage
+    .from(COVERS_BUCKET)
+    .getPublicUrl(path);
+
+  return data.publicUrl;
+}
+
+/** Recupera o caminho do arquivo através da URL pública. */
+function coverPathFromUrl(url) {
+  if (!url) return null;
+
+  const marker = `/${COVERS_BUCKET}/`;
+  const index = url.indexOf(marker);
+
+  return index === -1
+    ? null
+    : decodeURIComponent(url.slice(index + marker.length));
+}
+
+/** Remove uma imagem do Storage. */
+async function removeCover(url) {
+  const path = coverPathFromUrl(url);
+
+  if (!path) return;
+
+  const { error } = await supabase.storage
+    .from(COVERS_BUCKET)
+    .remove([path]);
+
+  if (error) {
+    console.warn("Não foi possível remover a capa:", error);
+  }
+}
+
+/** Cadastra ou atualiza o lançamento e suas faixas. */
+async function persistRelease(dados, coverUrl) {
+  let releaseId = editingReleaseId;
+
+  const categoria = getCategory(dados.faixaDetalhes.length);
+
+  // Dados da tabela midia.
+  const dadosMidia = {
+    titulo: dados.title,
+    tipo: categoria,
+    dataEnvio: String(dados.year),
+    capa_url: coverUrl,
+    url: null
+  };
+
+  // 1. Cadastro ou edição da mídia.
+  if (releaseId !== null) {
+
+    const { error } = await supabase
+      .from("midia")
+      .update(dadosMidia)
+      .eq("id", releaseId);
+
+    if (error) throw error;
+
+    // 2. Remove as faixas anteriores.
+    const { error: deleteError } = await supabase
+      .from("faixas")
+      .delete()
+      .eq("id_midia", releaseId);
+
+    if (deleteError) throw deleteError;
+
+  } else {
+
+    const { data, error } = await supabase
+      .from("midia")
+      .insert(dadosMidia)
+      .select("id")
+      .single();
+
+    if (error) throw error;
+
+    releaseId = data.id;
+  }
+
+  // 3. Prepara as faixas para inserção.
+  const faixasParaInserir = dados.faixaDetalhes.map(track => ({
+    numero: track.numero,
+    nome: track.nome,
+    duracao: track.duracao || null,
+    link: track.link || null,
+    id_midia: releaseId
+  }));
+
+  // 4. Insere as faixas na tabela faixas.
+  const { error: tracksError } = await supabase
+    .from("faixas")
+    .insert(faixasParaInserir);
+
+  if (tracksError) throw tracksError;
+}
+
+/* =========================================================
+   CARDS DOS LANÇAMENTOS
+   ========================================================= */
 
 function cardTemplate(release) {
-  const cover = release.cover
-    ? `<img src="${release.cover}" alt="Capa de ${escapeHTML(release.title)}">`
+
+    const cover = release.cover
+    ? `<img src="${escapeHTML(release.cover)}" alt="Capa de ${escapeHTML(release.title)}">`
     : `
       <div class="card__cover-art">
         <svg viewBox="0 0 24 24" width="54" height="54"
@@ -104,7 +251,7 @@ function cardTemplate(release) {
       </div>`;
 
   return `
-    <article class="card" data-category="${release.category}">
+    <article class="card" data-category="${release.category}" data-release-id="${escapeHTML(release.id)}" tabindex="0" role="button" aria-label="Ver detalhes de ${escapeHTML(release.title)}">
 
       <div class="card__cover">
         ${cover}
@@ -113,7 +260,7 @@ function cardTemplate(release) {
 
           <button class="icon-btn"
             type="button"
-            data-edit-id="${release.id}"
+            data-edit-id="${escapeHTML(release.id)}"
             aria-label="Editar ${escapeHTML(release.title)}">
             <svg viewBox="0 0 24 24" width="17" height="17"
               fill="none" stroke="currentColor" stroke-width="2">
@@ -124,7 +271,7 @@ function cardTemplate(release) {
 
           <button class="icon-btn icon-btn--danger"
             type="button"
-            data-delete-id="${release.id}"
+            data-delete-id="${escapeHTML(release.id)}"
             aria-label="Excluir ${escapeHTML(release.title)}">
             <svg viewBox="0 0 24 24" width="17" height="17"
               fill="none" stroke="currentColor" stroke-width="2">
@@ -149,7 +296,7 @@ function cardTemplate(release) {
         </h3>
 
         <p class="card__meta">
-          ${release.year} · ${release.tracks}
+          ${escapeHTML(release.year)} · ${release.tracks}
           ${release.tracks === 1 ? "faixa" : "faixas"}
         </p>
       </div>
@@ -176,11 +323,13 @@ function renderReleases() {
     return matchesCategory && matchesSearch;
   });
 
-  // Ordenação
+  // Ordenação.
   if (sortSelect) {
     switch (sortSelect.selectedIndex) {
       case 1:
-        filteredReleases.sort((a, b) => a.year - b.year);
+        filteredReleases.sort((a, b) =>
+          Number(a.year) - Number(b.year)
+        );
         break;
 
       case 2:
@@ -190,7 +339,9 @@ function renderReleases() {
         break;
 
       default:
-        filteredReleases.sort((a, b) => b.year - a.year);
+        filteredReleases.sort((a, b) =>
+          Number(b.year) - Number(a.year)
+        );
     }
   }
 
@@ -203,23 +354,19 @@ function renderReleases() {
   grid.hidden = !hasReleases;
   emptyState.hidden = hasReleases;
 
-  // Estatísticas consideram todos os lançamentos,
-  // independentemente do filtro selecionado.
+  // Estatísticas de todos os lançamentos.
   statTotal.textContent = releases.length;
 
-  statSingle.textContent = releases.filter(
-    r => r.category === "single"
-  ).length;
+  statSingle.textContent =
+    releases.filter(r => r.category === "single").length;
 
-  statEp.textContent = releases.filter(
-    r => r.category === "ep"
-  ).length;
+  statEp.textContent =
+    releases.filter(r => r.category === "ep").length;
 
-  statAlbum.textContent = releases.filter(
-    r => r.category === "album"
-  ).length;
+  statAlbum.textContent =
+    releases.filter(r => r.category === "album").length;
 
-  // Mensagem do estado vazio
+  // Mensagem do estado vazio.
   const emptyTitle = emptyState.querySelector("h2");
   const emptyDescription = emptyState.querySelector("p");
 
@@ -234,6 +381,74 @@ function renderReleases() {
         "Não existem lançamentos para os filtros selecionados.";
     }
   }
+}
+
+/* =========================================================
+   VISUALIZAÇÃO DOS DETALHES DO LANÇAMENTO
+   ========================================================= */
+
+function detailsTemplate(release) {
+  const cover = release.cover
+    ? `<img class="details__cover" src="${escapeHTML(release.cover)}" alt="Capa de ${escapeHTML(release.title)}">`
+    : `<div class="details__cover details__cover--empty" aria-label="Sem capa">
+         <span>♪</span>
+       </div>`;
+
+  const tracks = (release.faixaDetalhes || []).map(track => `
+    <li class="details-track">
+      <span class="details-track__number">${escapeHTML(track.numero)}</span>
+      <span class="details-track__name">${escapeHTML(track.nome)}</span>
+      <span class="details-track__duration">${escapeHTML(track.duracao || "—")}</span>
+      ${track.link
+        ? `<a class="details-track__link" href="${escapeHTML(track.link)}" target="_blank" rel="noopener noreferrer" aria-label="Ouvir ${escapeHTML(track.nome)}">Ouvir ↗</a>`
+        : `<span class="details-track__no-link">Sem link</span>`}
+    </li>
+  `).join("");
+
+  return `
+    <div class="details__summary">
+      ${cover}
+      <div class="details__info">
+        <span class="badge badge--${escapeHTML(release.category)}">${escapeHTML(CATEGORY_LABEL[release.category] || "Lançamento")}</span>
+        <h2>${escapeHTML(release.title)}</h2>
+        <p>${escapeHTML(release.year)} · ${release.tracks} ${release.tracks === 1 ? "faixa" : "faixas"}</p>
+      </div>
+    </div>
+
+    <section class="details__tracks">
+      <div class="details__tracks-head">
+        <h3>Faixas</h3>
+        <span>${release.tracks} ${release.tracks === 1 ? "música" : "músicas"}</span>
+      </div>
+      ${release.tracks
+        ? `<ol class="details-track-list">${tracks}</ol>`
+        : `<p class="details__empty">Este lançamento ainda não possui faixas cadastradas.</p>`}
+    </section>
+  `;
+}
+
+function openDetailsModal(release) {
+  if (!release || !detailsModal || !detailsContent) return;
+
+  detailsContent.innerHTML = detailsTemplate(release);
+  detailsModal.hidden = false;
+  document.body.style.overflow = "hidden";
+  detailsModal.querySelector("[data-close-details]")?.focus();
+}
+
+function closeDetailsModal() {
+  if (!detailsModal) return;
+  detailsModal.hidden = true;
+  detailsContent.innerHTML = "";
+  if (modal.hidden) document.body.style.overflow = "";
+}
+
+if (detailsModal) {
+  detailsModal.addEventListener("click", event => {
+    if (event.target === detailsModal || event.target.closest("[data-close-details]")) {
+      closeDetailsModal();
+    }
+  });
 }
 
 /* ---------- Filtros por categoria ---------- */
@@ -263,7 +478,6 @@ if (sortSelect) {
 }
 
 /* ---------- Abrir e fechar modal ---------- */
-
 function openModal(release = null) {
   form.reset();
   trackList.innerHTML = "";
@@ -345,7 +559,11 @@ modal.addEventListener("click", event => {
 });
 
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !modal.hidden) {
+  if (event.key !== "Escape") return;
+
+  if (detailsModal && !detailsModal.hidden) {
+    closeDetailsModal();
+  } else if (!modal.hidden) {
     closeModal();
   }
 });
@@ -404,6 +622,7 @@ function addTrack(track = {}) {
   duracaoInput.value = track.duracao || "";
   linkInput.value = track.link || "";
 
+  // Remove a faixa selecionada.
   li.querySelector(".icon-btn").addEventListener("click", () => {
     li.remove();
     updateTrackUI();
@@ -418,6 +637,7 @@ function addTrack(track = {}) {
   updateTrackUI();
 }
 
+/** Atualiza a numeração, quantidade e categoria das faixas. */
 function updateTrackUI() {
   const items = [...trackList.children];
 
@@ -469,24 +689,23 @@ coverInput.addEventListener("change", () => {
 
 /* ---------- Cadastro e edição ---------- */
 
-form.addEventListener("submit", event => {
+form.addEventListener("submit", async event => {
   event.preventDefault();
 
-  const anoValue = Number(ano.value);
+  const anoValue = ano.value.trim();
 
   titulo.classList.toggle("invalid", !titulo.value.trim());
-  ano.classList.toggle("invalid", !ano.value.trim());
+  ano.classList.toggle("invalid", !anoValue);
 
-  if (!titulo.value.trim() || !ano.value.trim()) {
+  // Validação do título e ano.
+  if (!titulo.value.trim() || !anoValue) {
     alert("Preencha o título e o ano do lançamento.");
     return;
   }
 
-  if (
-    !Number.isInteger(anoValue) ||
-    anoValue < 1900 ||
-    anoValue > 2100
-  ) {
+  if (!/^\d{4}$/.test(anoValue) ||
+      Number(anoValue) < 1900 ||
+      Number(anoValue) > 2100) {
     ano.classList.add("invalid");
     alert("Informe um ano válido entre 1900 e 2100.");
     return;
@@ -498,9 +717,7 @@ form.addEventListener("submit", event => {
       const nome = li.querySelector('[name="faixa"]').value.trim();
       const duracao = li.querySelector('[name="duracao"]').value.trim();
       const link = li.querySelector('[name="link"]').value.trim();
-      const linkInput = li.querySelector('[name="link"]');
-
-      let linkValido = true;
+      const linkInput = li.querySelector('[name="link"]');      let linkValido = true;
 
       if (link) {
         try {
@@ -522,11 +739,13 @@ form.addEventListener("submit", event => {
       };
     });
 
+  // Verifica se existe pelo menos uma faixa.
   if (faixaDetalhes.length === 0) {
     alert("Adicione pelo menos uma faixa.");
     return;
   }
 
+  // Verifica se todas as faixas possuem nome.
   if (faixaDetalhes.some(track => !track.nome)) {
     alert("Preencha o nome de todas as faixas.");
 
@@ -538,142 +757,163 @@ form.addEventListener("submit", event => {
     return;
   }
 
+  // Verifica os links.
   if (faixaDetalhes.some(track => !track.linkValido)) {
     alert("Verifique os links informados. Utilize URLs HTTP ou HTTPS.");
     return;
   }
 
-  const salvarObra = coverDataUrl => {
-    const quantidadeFaixas = faixaDetalhes.length;
-
-    const dados = {
-      title: titulo.value.trim(),
-      year: anoValue,
-      tracks: quantidadeFaixas,
-      category: getCategory(quantidadeFaixas),
-      cover: coverDataUrl,
-      faixaDetalhes: faixaDetalhes.map(
-        ({ linkValido, ...track }) => track
-      )
-    };
-
-    if (editingReleaseId !== null) {
-      // Edição de lançamento existente.
-      const index = releases.findIndex(
-        release => release.id === editingReleaseId
-      );
-
-      if (index === -1) {
-        alert("Lançamento não encontrado.");
-        return;
-      }
-
-      const releaseAnterior = releases[index];
-
-      releases[index] = {
-        ...releaseAnterior,
-        ...dados,
-        cover: coverDataUrl || releaseAnterior.cover || null
-      };
-
-      if (!saveReleases()) {
-        releases[index] = releaseAnterior;
-        return;
-      }
-
-      alert("Lançamento atualizado com sucesso!");
-
-    } else {
-      // Cadastro de novo lançamento.
-      const novoLancamento = {
-        id: Date.now(),
-        ...dados
-      };
-
-      releases.unshift(novoLancamento);
-
-      if (!saveReleases()) {
-        releases.shift();
-        return;
-      }
-
-      alert("Lançamento cadastrado com sucesso!");
-    }
-
-    renderReleases();
-    closeModal();
-  };
-
-  // Converte a imagem em Data URL para armazená-la no navegador.
   const coverFile = coverInput.files[0];
 
-  if (coverFile) {
-    if (!coverFile.type.startsWith("image/")) {
-      alert("Selecione um arquivo de imagem válido.");
-      return;
+  if (coverFile && !coverFile.type.startsWith("image/")) {
+    alert("Selecione um arquivo de imagem válido.");
+    return;
+  }
+
+  // Recupera o lançamento anterior em caso de edição.
+  const releaseAnterior = editingReleaseId !== null
+    ? releases.find(r => String(r.id) === String(editingReleaseId))
+    : null;
+
+  // Organiza os dados do lançamento.
+  const dados = {
+    title: titulo.value.trim(),
+    year: anoValue,
+    faixaDetalhes: faixaDetalhes.map(({ linkValido, ...track }) => track)
+  };
+
+  const eraEdicao = editingReleaseId !== null;
+
+  // Evita cliques duplos enquanto salva.
+  submitButton.disabled = true;
+
+  const textoOriginal = submitButton.textContent;
+  submitButton.textContent = "Salvando...";
+
+  let novaCapaUrl = null;
+
+  try {
+    // 1. Mantém a capa antiga ou envia uma nova.
+    let coverUrl = releaseAnterior?.cover || null;
+
+    if (coverFile) {
+      novaCapaUrl = await uploadCover(coverFile);
+      coverUrl = novaCapaUrl;
     }
 
-    const reader = new FileReader();
+    // 2. Salva o lançamento e suas faixas no banco.
+    await persistRelease(dados, coverUrl);
 
-    reader.onload = () => salvarObra(reader.result);
+    // 3. Remove a capa antiga caso tenha sido substituída.
+    if (coverFile && releaseAnterior?.cover) {
+      await removeCover(releaseAnterior.cover);
+    }
 
-    reader.onerror = () => {
-      alert("Não foi possível carregar a imagem da capa.");
-    };
+    // 4. Atualiza os lançamentos exibidos.
+    await fetchReleases();
 
-    reader.readAsDataURL(coverFile);
+    // 5. Fecha o modal.
+    closeModal();
 
-  } else {
-    const releaseAnterior = editingReleaseId !== null
-      ? releases.find(r => r.id === editingReleaseId)
-      : null;
+    alert(eraEdicao
+      ? "Lançamento atualizado com sucesso!"
+      : "Lançamento cadastrado com sucesso!");
 
-    salvarObra(releaseAnterior?.cover || null);
+  } catch (error) {
+    console.error("Erro ao salvar lançamento:", error);
+
+    // Remove a nova capa caso o cadastro tenha falhado.
+    if (novaCapaUrl) {
+      await removeCover(novaCapaUrl);
+    }
+
+    alert("Não foi possível salvar o lançamento. Tente novamente.");
+
+  } finally {
+    submitButton.disabled = false;
+    submitButton.textContent = textoOriginal;
   }
 });
 
-/* ---------- Eventos dos cards: editar e excluir ---------- */
+/* ---------- Eventos dos cards: detalhes, editar e excluir ---------- */
 
-grid.addEventListener("click", event => {
+grid.addEventListener("click", async event => {
   const editButton = event.target.closest("[data-edit-id]");
   const deleteButton = event.target.closest("[data-delete-id]");
 
+  // Edição do lançamento.
   if (editButton) {
-    const id = Number(editButton.dataset.editId);
-
-    const release = releases.find(item => item.id === id);
-
+    event.stopPropagation();
+    const id = editButton.dataset.editId;
+    const release = releases.find(item => String(item.id) === id);
     if (release) openModal(release);
+    return;
   }
 
+  // Exclusão do lançamento.
   if (deleteButton) {
-    const id = Number(deleteButton.dataset.deleteId);
-
-    const release = releases.find(item => item.id === id);
-
+    event.stopPropagation();
+    const id = deleteButton.dataset.deleteId;
+    const release = releases.find(item => String(item.id) === id);
     if (!release) return;
 
     const confirmar = confirm(
       `Deseja realmente excluir o lançamento "${release.title}"?`
     );
-
     if (!confirmar) return;
 
-    const index = releases.findIndex(item => item.id === id);
-    const [removido] = releases.splice(index, 1);
+    deleteButton.disabled = true;
 
-    if (!saveReleases()) {
-      releases.splice(index, 0, removido);
-      return;
+    try {
+      const { error: tracksError } = await supabase
+        .from("faixas")
+        .delete()
+        .eq("id_midia", id);
+      if (tracksError) throw tracksError;
+
+      const { error } = await supabase
+        .from("midia")
+        .delete()
+        .eq("id", id);
+      if (error) throw error;
+
+      await removeCover(release.cover);
+      await fetchReleases();
+      alert("Lançamento excluído com sucesso!");
+    } catch (error) {
+      console.error("Erro ao excluir lançamento:", error);
+      alert("Não foi possível excluir o lançamento.");
+      deleteButton.disabled = false;
     }
-
-    renderReleases();
-
-    alert("Lançamento excluído com sucesso!");
+    return;
   }
+
+  // Clique no restante do card abre os detalhes.
+  const card = event.target.closest(".card[data-release-id]");
+  if (!card) return;
+
+  const release = releases.find(item =>
+    String(item.id) === card.dataset.releaseId
+  );
+  if (release) openDetailsModal(release);
+});
+
+// Permite abrir os detalhes pelo teclado (Enter ou Espaço).
+grid.addEventListener("keydown", event => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  if (event.target.closest("button, a, input")) return;
+
+  const card = event.target.closest(".card[data-release-id]");
+  if (!card) return;
+
+  event.preventDefault();
+  const release = releases.find(item =>
+    String(item.id) === card.dataset.releaseId
+  );
+  if (release) openDetailsModal(release);
 });
 
 /* ---------- Inicialização ---------- */
 
-renderReleases();
 updateTrackUI();
+await fetchReleases();
