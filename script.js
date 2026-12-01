@@ -32,6 +32,8 @@ function getCategory(trackAmount) {
 const grid = document.getElementById("releaseGrid");
 const emptyState = document.getElementById("emptyState");
 const modal = document.getElementById("modal");
+const detailsModal = document.getElementById("detailsModal");
+const detailsContent = document.getElementById("detailsContent");
 const form = document.getElementById("releaseForm");
 const submitButton = document.getElementById("btnPublicar");
 
@@ -185,7 +187,6 @@ async function persistRelease(dados, coverUrl) {
 
   // 1. Cadastro ou edição da mídia.
   if (releaseId !== null) {
-
     const { error } = await supabase
       .from("midia")
       .update(dadosMidia)
@@ -200,9 +201,7 @@ async function persistRelease(dados, coverUrl) {
       .eq("id_midia", releaseId);
 
     if (deleteError) throw deleteError;
-
   } else {
-
     const { data, error } = await supabase
       .from("midia")
       .insert(dadosMidia)
@@ -248,7 +247,7 @@ function cardTemplate(release) {
       </div>`;
 
   return `
-    <article class="card" data-category="${release.category}">
+    <article class="card" data-category="${release.category}" data-release-id="${escapeHTML(release.id)}" tabindex="0" role="button" aria-label="Ver detalhes de ${escapeHTML(release.title)}">
 
       <div class="card__cover">
         ${cover}
@@ -380,6 +379,72 @@ function renderReleases() {
   }
 }
 
+/* =========================================================
+   VISUALIZAÇÃO DOS DETALHES DO LANÇAMENTO
+   ========================================================= */
+
+function detailsTemplate(release) {
+  const cover = release.cover
+    ? `<img class="details__cover" src="${escapeHTML(release.cover)}" alt="Capa de ${escapeHTML(release.title)}">`
+    : `<div class="details__cover details__cover--empty" aria-label="Sem capa">
+         <span>♪</span>
+       </div>`;
+
+  const tracks = (release.faixaDetalhes || []).map(track => `
+    <li class="details-track">
+      <span class="details-track__number">${escapeHTML(track.numero)}</span>
+      <span class="details-track__name">${escapeHTML(track.nome)}</span>
+      <span class="details-track__duration">${escapeHTML(track.duracao || "—")}</span>
+      ${track.link
+        ? `<a class="details-track__link" href="${escapeHTML(track.link)}" target="_blank" rel="noopener noreferrer" aria-label="Ouvir ${escapeHTML(track.nome)}">Ouvir ↗</a>`
+        : `<span class="details-track__no-link">Sem link</span>`}
+    </li>
+  `).join("");
+
+  return `
+    <div class="details__summary">
+      ${cover}
+      <div class="details__info">
+        <span class="badge badge--${escapeHTML(release.category)}">${escapeHTML(CATEGORY_LABEL[release.category] || "Lançamento")}</span>
+        <h2>${escapeHTML(release.title)}</h2>
+        <p>${escapeHTML(release.year)} · ${release.tracks} ${release.tracks === 1 ? "faixa" : "faixas"}</p>
+      </div>
+    </div>
+    <section class="details__tracks">
+      <div class="details__tracks-head">
+        <h3>Faixas</h3>
+        <span>${release.tracks} ${release.tracks === 1 ? "música" : "músicas"}</span>
+      </div>
+      ${release.tracks
+        ? `<ol class="details-track-list">${tracks}</ol>`
+        : `<p class="details__empty">Este lançamento ainda não possui faixas cadastradas.</p>`}
+    </section>
+  `;
+}
+
+function openDetailsModal(release) {
+  if (!release || !detailsModal || !detailsContent) return;
+  detailsContent.innerHTML = detailsTemplate(release);
+  detailsModal.hidden = false;
+  document.body.style.overflow = "hidden";
+  detailsModal.querySelector("[data-close-details]")?.focus();
+}
+
+function closeDetailsModal() {
+  if (!detailsModal) return;
+  detailsModal.hidden = true;
+  detailsContent.innerHTML = "";
+  if (modal.hidden) document.body.style.overflow = "";
+}
+
+if (detailsModal) {
+  detailsModal.addEventListener("click", event => {
+    if (event.target === detailsModal || event.target.closest("[data-close-details]")) {
+      closeDetailsModal();
+    }
+  });
+}
+
 /* ---------- Filtros por categoria ---------- */
 
 document.querySelectorAll(".chip").forEach(chip => {
@@ -434,7 +499,6 @@ function openModal(release = null) {
     (release.faixaDetalhes || []).forEach(track => {
       addTrack(track);
     });
-
   } else {
     modalTitle.textContent = "Novo Lançamento Musical";
 
@@ -489,7 +553,10 @@ modal.addEventListener("click", event => {
 });
 
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !modal.hidden) {
+  if (event.key !== "Escape") return;
+  if (detailsModal && !detailsModal.hidden) {
+    closeDetailsModal();
+  } else if (!modal.hidden) {
     closeModal();
   }
 });
@@ -746,7 +813,6 @@ form.addEventListener("submit", async event => {
     alert(eraEdicao
       ? "Lançamento atualizado com sucesso!"
       : "Lançamento cadastrado com sucesso!");
-
   } catch (error) {
     console.error("Erro ao salvar lançamento:", error);
 
@@ -756,14 +822,13 @@ form.addEventListener("submit", async event => {
     }
 
     alert("Não foi possível salvar o lançamento. Tente novamente.");
-
   } finally {
     submitButton.disabled = false;
     submitButton.textContent = textoOriginal;
   }
 });
 
-/* ---------- Eventos dos cards: editar e excluir ---------- */
+/* ---------- Eventos dos cards: detalhes, editar e excluir ---------- */
 
 grid.addEventListener("click", async event => {
   const editButton = event.target.closest("[data-edit-id]");
@@ -771,22 +836,21 @@ grid.addEventListener("click", async event => {
 
   // Edição do lançamento.
   if (editButton) {
-    const id = editButton.dataset.editId;
+    event.stopPropagation();
 
-    const release = releases.find(item =>
-      String(item.id) === id
-    );
+    const id = editButton.dataset.editId;
+    const release = releases.find(item => String(item.id) === id);
 
     if (release) openModal(release);
+    return;
   }
 
   // Exclusão do lançamento.
   if (deleteButton) {
-    const id = deleteButton.dataset.deleteId;
+    event.stopPropagation();
 
-    const release = releases.find(item =>
-      String(item.id) === id
-    );
+    const id = deleteButton.dataset.deleteId;
+    const release = releases.find(item => String(item.id) === id);
 
     if (!release) return;
 
@@ -822,13 +886,40 @@ grid.addEventListener("click", async event => {
       await fetchReleases();
 
       alert("Lançamento excluído com sucesso!");
-
     } catch (error) {
       console.error("Erro ao excluir lançamento:", error);
       alert("Não foi possível excluir o lançamento.");
       deleteButton.disabled = false;
     }
+    return;
   }
+
+  // Clique no restante do card abre os detalhes.
+  const card = event.target.closest(".card[data-release-id]");
+  if (!card) return;
+
+  const release = releases.find(item =>
+    String(item.id) === card.dataset.releaseId
+  );
+
+  if (release) openDetailsModal(release);
+});
+
+// Permite abrir os detalhes pelo teclado (Enter ou Espaço).
+grid.addEventListener("keydown", event => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  if (event.target.closest("button, a, input")) return;
+
+  const card = event.target.closest(".card[data-release-id]");
+  if (!card) return;
+
+  event.preventDefault();
+
+  const release = releases.find(item =>
+    String(item.id) === card.dataset.releaseId
+  );
+
+  if (release) openDetailsModal(release);
 });
 
 /* ---------- Inicialização ---------- */
